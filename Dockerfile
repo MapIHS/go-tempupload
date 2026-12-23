@@ -1,5 +1,5 @@
 # build stage
-FROM golang:1.25-bookworm AS builder
+FROM golang:1.27-trixie AS builder
 WORKDIR /src
 
 COPY go.mod go.sum ./
@@ -9,7 +9,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o app .
 
 # runtime stage
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot
 WORKDIR /app
 COPY --from=builder /src/app /app/app
 

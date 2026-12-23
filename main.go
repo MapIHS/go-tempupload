@@ -11,12 +11,9 @@ import (
 
 	"github.com/MapIHS/tempuploud/helpers"
 	"github.com/MapIHS/tempuploud/routes"
-	"github.com/MapIHS/tempuploud/types"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 	"github.com/subosito/gotenv"
 )
 
@@ -48,6 +45,18 @@ func main() {
 		}
 	}
 
+	apiKeys, err := helpers.ParseSecrets("API_KEYS", os.Getenv("API_KEYS"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if len(apiKeys) == 0 {
+		log.Print("API_KEYS is not set: uploads are disabled")
+	}
+	originSecrets, err := helpers.ParseSecrets("CLOUDFLARE_ORIGIN_SECRET", os.Getenv("CLOUDFLARE_ORIGIN_SECRET"))
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
 
 	if err != nil {
@@ -61,31 +70,17 @@ func main() {
 		o.UsePathStyle = usePathStyle
 	})
 
-	r := chi.NewRouter()
-
-	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
-	r.Use(middleware.Logger)
-	r.Use(middleware.Recoverer)
-	r.Use(middleware.Timeout(30 * time.Second))
-
-	r.NotFound(helpers.WriteNotFound)
-	r.MethodNotAllowed(helpers.WriteMethodNotAllowed)
-
-	up := routes.NewUploadRoute(&routes.Upload{
-		Bucket:    bucket,
-		Presigner: s3.NewPresignClient(s3Client),
-		Expires:   expires,
-		MaxUpload: 32 << 20,
-		KeyPrefix: "uploads/",
+	handler := routes.NewRouter(routes.Options{
+		Upload: routes.NewUploadRoute(&routes.Upload{
+			Bucket:    bucket,
+			Presigner: s3.NewPresignClient(s3Client),
+			Expires:   expires,
+			MaxUpload: 32 << 20,
+			KeyPrefix: "uploads/",
+		}),
+		APIKeys:       apiKeys,
+		OriginSecrets: originSecrets,
 	})
-
-	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
-		helpers.WriteDATA(w, http.StatusOK, types.Message{Message: "OK"})
-	})
-
-	r.Post("/upload/presign", up.HandlePresignUpload)
-	r.Get("/file/*", up.HandleGetFile)
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -93,5 +88,19 @@ func main() {
 	}
 	addr := fmt.Sprintf(":%s", port)
 	log.Printf("listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, r))
+	log.Fatal(newServer(addr, handler).ListenAndServe())
+}
+
+func newServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      35 * time.Second,
+		// Heroku's router reuses idle connections for 90 seconds; closing them
+		// sooner would race with its next request.
+		IdleTimeout:    95 * time.Second,
+		MaxHeaderBytes: 64 << 10,
+	}
 }

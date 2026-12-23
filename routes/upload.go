@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -16,6 +17,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/go-chi/chi/v5"
 )
+
+// linkSafeExt keeps spaces, "#", "?" and the like out of keys: clients paste
+// them into links unescaped, and chat apps cut the link at such a character.
+var linkSafeExt = regexp.MustCompile(`^\.[a-z0-9]{1,10}$`)
 
 type Upload struct {
 	Bucket    string
@@ -37,7 +42,7 @@ func NewUploadRoute(app *Upload) *Upload {
 
 func (u *Upload) buildObjectKey(filename string) string {
 	ext := strings.ToLower(filepath.Ext(filename))
-	if ext == "" {
+	if !linkSafeExt.MatchString(ext) {
 		ext = ".bin"
 	}
 
@@ -80,6 +85,17 @@ func (u *Upload) HandleGetFile(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, out.URL, http.StatusFound)
+}
+
+// opensInline reports whether a browser may display the file. Everything else
+// is downloaded: a page or script opened from our link would be free hosting
+// for phishing. SVG and other XML can contain scripts.
+func opensInline(mediaType string) bool {
+	if mediaType == "application/ogg" {
+		return true
+	}
+	kind, subtype, _ := strings.Cut(mediaType, "/")
+	return (kind == "image" || kind == "video" || kind == "audio") && !strings.HasSuffix(subtype, "xml")
 }
 
 // HandlePresignUpload lets clients upload bytes directly to storage.
@@ -132,17 +148,26 @@ func (u *Upload) HandlePresignUpload(w http.ResponseWriter, r *http.Request) {
 	if input.ContentType == "" {
 		input.ContentType = "application/octet-stream"
 	}
-	if _, _, err := mime.ParseMediaType(input.ContentType); err != nil || strings.ContainsAny(input.ContentType, "\r\n") {
+	storedType, _, err := mime.ParseMediaType(input.ContentType)
+	if err != nil || strings.ContainsAny(input.ContentType, "\r\n") {
 		helpers.WriteError(w, http.StatusBadRequest, "Invalid content_type")
 		return
 	}
 	key := u.buildObjectKey(input.Filename)
-	out, err := u.Presigner.PresignPutObject(r.Context(), &s3.PutObjectInput{
+	object := &s3.PutObjectInput{
 		Bucket:        aws.String(u.Bucket),
 		Key:           aws.String(key),
 		ContentType:   aws.String(input.ContentType),
 		ContentLength: aws.Int64(input.Size),
-	}, func(o *s3.PresignOptions) {
+		// The URL stays valid after the upload; storage then refuses a second
+		// write, so a shared link cannot change its content.
+		IfNoneMatch: aws.String("*"),
+	}
+	if !opensInline(storedType) {
+		object.ContentDisposition = aws.String("attachment")
+	}
+	// Every header above is signed, so an uploader cannot leave one out.
+	out, err := u.Presigner.PresignPutObject(r.Context(), object, func(o *s3.PresignOptions) {
 		o.Expires = u.Expires
 	})
 	if err != nil {
